@@ -436,9 +436,9 @@ func TestNoDedup(t *testing.T) {
 		t.Errorf("mainCache has %d items, want %d", g.mainCache.items(), wantItems)
 	}
 
-	// If the singleflight callback doesn't double-check the cache again
-	// upon entry, we would increment nbytes twice but the entry would
-	// only be in the cache once.
+	// Even though the singleflight callback ran twice (adding the same
+	// key twice), cache.add must replace the old entry and account for
+	// its size only once.
 	const wantBytes = int64(len(testkey) + len(testval))
 	if g.mainCache.nbytes != wantBytes {
 		t.Errorf("cache has %d bytes, want %d", g.mainCache.nbytes, wantBytes)

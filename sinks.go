@@ -22,6 +22,8 @@ import (
 	"github.com/golang/protobuf/proto"
 )
 
+var errSinkNotSet = errors.New("groupcache: Getter did not call a Sink Set method")
+
 // A Sink receives data from a Get call.
 //
 // Implementation of Getter must call exactly one of the Set methods
@@ -71,19 +73,22 @@ func StringSink(sp *string) Sink {
 }
 
 type stringSink struct {
-	sp *string
-	v  ByteView
-	// TODO(bradfitz): track whether any Sets were called.
+	sp  *string
+	v   ByteView
+	set bool
 }
 
 func (s *stringSink) view() (ByteView, error) {
-	// TODO(bradfitz): return an error if no Set was called
+	if !s.set {
+		return ByteView{}, errSinkNotSet
+	}
 	return s.v, nil
 }
 
 func (s *stringSink) SetString(v string) error {
 	s.v.b = nil
 	s.v.s = v
+	s.set = true
 	*s.sp = v
 	return nil
 }
@@ -98,6 +103,8 @@ func (s *stringSink) SetProto(m proto.Message) error {
 		return err
 	}
 	s.v.b = b
+	s.v.s = ""
+	s.set = true
 	*s.sp = string(b)
 	return nil
 }
@@ -112,23 +119,25 @@ func ByteViewSink(dst *ByteView) Sink {
 
 type byteViewSink struct {
 	dst *ByteView
+	set bool
 
-	// if this code ever ends up tracking that at least one set*
-	// method was called, don't make it an error to call set
-	// methods multiple times. Lorry's payload.go does that, and
-	// it makes sense. The comment at the top of this file about
-	// "exactly one of the Set methods" is overly strict. We
-	// really care about at least once (in a handler), but if
-	// multiple handlers fail (or multiple functions in a program
-	// using a Sink), it's okay to re-use the same one.
+	// Calling Set more than once is allowed. The comment at the top
+	// of this file about "exactly one of the Set methods" is overly
+	// strict. We really care about at least once, but if multiple
+	// handlers fail (or multiple functions in a program using a Sink),
+	// it's okay to re-use the same one.
 }
 
 func (s *byteViewSink) setView(v ByteView) error {
 	*s.dst = v
+	s.set = true
 	return nil
 }
 
 func (s *byteViewSink) view() (ByteView, error) {
+	if !s.set {
+		return ByteView{}, errSinkNotSet
+	}
 	return *s.dst, nil
 }
 
@@ -138,16 +147,19 @@ func (s *byteViewSink) SetProto(m proto.Message) error {
 		return err
 	}
 	*s.dst = ByteView{b: b}
+	s.set = true
 	return nil
 }
 
 func (s *byteViewSink) SetBytes(b []byte) error {
 	*s.dst = ByteView{b: cloneBytes(b)}
+	s.set = true
 	return nil
 }
 
 func (s *byteViewSink) SetString(v string) error {
 	*s.dst = ByteView{s: v}
+	s.set = true
 	return nil
 }
 
@@ -162,10 +174,14 @@ type protoSink struct {
 	dst proto.Message // authoritative value
 	typ string
 
-	v ByteView // encoded
+	v   ByteView // encoded
+	set bool
 }
 
 func (s *protoSink) view() (ByteView, error) {
+	if !s.set {
+		return ByteView{}, errSinkNotSet
+	}
 	return s.v, nil
 }
 
@@ -176,6 +192,7 @@ func (s *protoSink) SetBytes(b []byte) error {
 	}
 	s.v.b = cloneBytes(b)
 	s.v.s = ""
+	s.set = true
 	return nil
 }
 
@@ -187,6 +204,7 @@ func (s *protoSink) SetString(v string) error {
 	}
 	s.v.b = b
 	s.v.s = ""
+	s.set = true
 	return nil
 }
 
@@ -205,6 +223,7 @@ func (s *protoSink) SetProto(m proto.Message) error {
 	}
 	s.v.b = b
 	s.v.s = ""
+	s.set = true
 	return nil
 }
 
@@ -218,9 +237,13 @@ func AllocatingByteSliceSink(dst *[]byte) Sink {
 type allocBytesSink struct {
 	dst *[]byte
 	v   ByteView
+	set bool
 }
 
 func (s *allocBytesSink) view() (ByteView, error) {
+	if !s.set {
+		return ByteView{}, errSinkNotSet
+	}
 	return s.v, nil
 }
 
@@ -231,6 +254,7 @@ func (s *allocBytesSink) setView(v ByteView) error {
 		*s.dst = []byte(v.s)
 	}
 	s.v = v
+	s.set = true
 	return nil
 }
 
@@ -253,6 +277,7 @@ func (s *allocBytesSink) setBytesOwned(b []byte) error {
 	*s.dst = cloneBytes(b) // another copy, protecting the read-only s.v.b view
 	s.v.b = b
 	s.v.s = ""
+	s.set = true
 	return nil
 }
 
@@ -263,6 +288,7 @@ func (s *allocBytesSink) SetString(v string) error {
 	*s.dst = []byte(v)
 	s.v.b = nil
 	s.v.s = v
+	s.set = true
 	return nil
 }
 
@@ -277,9 +303,13 @@ func TruncatingByteSliceSink(dst *[]byte) Sink {
 type truncBytesSink struct {
 	dst *[]byte
 	v   ByteView
+	set bool
 }
 
 func (s *truncBytesSink) view() (ByteView, error) {
+	if !s.set {
+		return ByteView{}, errSinkNotSet
+	}
 	return s.v, nil
 }
 
@@ -305,6 +335,7 @@ func (s *truncBytesSink) setBytesOwned(b []byte) error {
 	}
 	s.v.b = b
 	s.v.s = ""
+	s.set = true
 	return nil
 }
 
@@ -318,5 +349,6 @@ func (s *truncBytesSink) SetString(v string) error {
 	}
 	s.v.b = nil
 	s.v.s = v
+	s.set = true
 	return nil
 }

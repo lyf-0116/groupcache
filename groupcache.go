@@ -175,6 +175,12 @@ type Group struct {
 	// rand is only non-nil when testing,
 	// to get predictable results in TestPeers.
 	rand *rand.Rand
+
+	// cacheMu serializes changes to mainCache and hotCache so that a
+	// key can move between the two caches in one step, without ever
+	// being counted in both. It is placed after Stats to preserve
+	// Stats's 8-byte alignment on 32-bit platforms.
+	cacheMu sync.Mutex
 }
 
 // flightGroup is defined as an interface which flightgroup.Group
@@ -222,50 +228,17 @@ func (g *Group) Get(ctx context.Context, key string, dest Sink) error {
 		return setSinkView(dest, value)
 	}
 
-	// Optimization to avoid double unmarshalling or copying: keep
-	// track of whether the dest was already populated. One caller
-	// (if local) will set this; the losers will not. The common
-	// case will likely be one caller.
-	destPopulated := false
-	value, destPopulated, err := g.load(ctx, key, dest)
+	g.Stats.Loads.Add(1)
+	value, err := g.load(ctx, key)
 	if err != nil {
 		return err
-	}
-	if destPopulated {
-		return nil
 	}
 	return setSinkView(dest, value)
 }
 
 // load loads key either by invoking the getter locally or by sending it to another machine.
-func (g *Group) load(ctx context.Context, key string, dest Sink) (value ByteView, destPopulated bool, err error) {
-	g.Stats.Loads.Add(1)
+func (g *Group) load(ctx context.Context, key string) (ByteView, error) {
 	viewi, err := g.loadGroup.Do(key, func() (interface{}, error) {
-		// Check the cache again because singleflight can only dedup calls
-		// that overlap concurrently.  It's possible for 2 concurrent
-		// requests to miss the cache, resulting in 2 load() calls.  An
-		// unfortunate goroutine scheduling would result in this callback
-		// being run twice, serially.  If we don't check the cache again,
-		// cache.nbytes would be incremented below even though there will
-		// be only one entry for this key.
-		//
-		// Consider the following serialized event ordering for two
-		// goroutines in which this callback gets called twice for the
-		// same key:
-		// 1: Get("key")
-		// 2: Get("key")
-		// 1: lookupCache("key")
-		// 2: lookupCache("key")
-		// 1: load("key")
-		// 2: load("key")
-		// 1: loadGroup.Do("key", fn)
-		// 1: fn()
-		// 2: loadGroup.Do("key", fn)
-		// 2: fn()
-		if value, cacheHit := g.lookupCache(key); cacheHit {
-			g.Stats.CacheHits.Add(1)
-			return value, nil
-		}
 		g.Stats.LoadsDeduped.Add(1)
 		var value ByteView
 		var err error
@@ -281,28 +254,28 @@ func (g *Group) load(ctx context.Context, key string, dest Sink) (value ByteView
 			// probably boring (normal task movement), so not
 			// worth logging I imagine.
 		}
-		value, err = g.getLocally(ctx, key, dest)
+		value, err = g.getLocally(ctx, key)
 		if err != nil {
 			g.Stats.LocalLoadErrs.Add(1)
 			return nil, err
 		}
 		g.Stats.LocalLoads.Add(1)
-		destPopulated = true // only one caller of load gets this return value
 		g.populateCache(key, value, &g.mainCache)
 		return value, nil
 	})
-	if err == nil {
-		value = viewi.(ByteView)
-	}
-	return
-}
-
-func (g *Group) getLocally(ctx context.Context, key string, dest Sink) (ByteView, error) {
-	err := g.getter.Get(ctx, key, dest)
 	if err != nil {
 		return ByteView{}, err
 	}
-	return dest.view()
+	return viewi.(ByteView), nil
+}
+
+func (g *Group) getLocally(ctx context.Context, key string) (ByteView, error) {
+	var value ByteView
+	sink := ByteViewSink(&value)
+	if err := g.getter.Get(ctx, key, sink); err != nil {
+		return ByteView{}, err
+	}
+	return sink.view()
 }
 
 func (g *Group) getFromPeer(ctx context.Context, peer ProtoGetter, key string) (ByteView, error) {
@@ -343,11 +316,27 @@ func (g *Group) lookupCache(key string) (value ByteView, ok bool) {
 	return
 }
 
-func (g *Group) populateCache(key string, value ByteView, cache *cache) {
+func (g *Group) populateCache(key string, value ByteView, dstCache *cache) {
 	if g.cacheBytes <= 0 {
 		return
 	}
-	cache.add(key, value)
+
+	g.cacheMu.Lock()
+	defer g.cacheMu.Unlock()
+
+	// A key is either owned by this peer (mainCache) or mirrored from
+	// another peer (hotCache), never both. Remove any stale copy from
+	// the other cache before adding, so the move and its byte
+	// accounting happen together.
+	var otherCache *cache
+	if dstCache == &g.mainCache {
+		otherCache = &g.hotCache
+	} else {
+		otherCache = &g.mainCache
+	}
+	otherCache.remove(key)
+
+	dstCache.add(key, value)
 
 	// Evict items from cache(s) if necessary.
 	for {
@@ -425,9 +414,11 @@ func (c *cache) add(key string, value ByteView) {
 			OnEvicted: func(key lru.Key, value interface{}) {
 				val := value.(ByteView)
 				c.nbytes -= int64(len(key.(string))) + int64(val.Len())
-				c.nevict++
 			},
 		}
+	}
+	if old, ok := c.lru.Get(key); ok {
+		c.nbytes -= int64(len(key)) + int64(old.(ByteView).Len())
 	}
 	c.lru.Add(key, value)
 	c.nbytes += int64(len(key)) + int64(value.Len())
@@ -451,8 +442,17 @@ func (c *cache) get(key string) (value ByteView, ok bool) {
 func (c *cache) removeOldest() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.lru != nil {
+	if c.lru != nil && c.lru.Len() > 0 {
 		c.lru.RemoveOldest()
+		c.nevict++
+	}
+}
+
+func (c *cache) remove(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lru != nil {
+		c.lru.Remove(key)
 	}
 }
 
